@@ -81,6 +81,9 @@ STATS_FIELDS = (
 #: A host's status, first match wins: ``blocked`` (paused now, or mostly 401/403 in the
 #: window), ``rate_limited`` (cooling down now, or a 429 in the last hour), ``failing``
 #: (mostly 5xx or transport errors), ``idle`` (no requests in the window), else ``ok``.
+#: Mostly 5xx no longer counts once the host's latest attempt was answered (2xx/3xx): a
+#: busy server that recovered on a retry is ``ok``, not failing for the rest of the
+#: window. A host that mostly refuses stays ``blocked`` even after one answer.
 STATUSES = ("ok", "rate_limited", "blocked", "failing", "idle")
 ERROR_CHARS = 300
 
@@ -541,11 +544,12 @@ class Hosts:
                 (r[i] or 0 for i in range(1, 7)) if r else (0,) * 6)
             state = states.get(host) or HostState(host)
             cooling, paused = state.cooling(now), state.paused(now)
+            recovered = last.get(host) is not None and 200 <= last[host] < 400
             if paused or (requests and rejected * 2 > requests):
                 status = "blocked"
             elif cooling or limited_recent:
                 status = "rate_limited"
-            elif requests and errors * 2 > requests:
+            elif requests and errors * 2 > requests and not recovered:
                 status = "failing"
             else:
                 status = "ok" if requests else "idle"

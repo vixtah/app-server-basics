@@ -321,6 +321,21 @@ def test_counts_every_attempt_but_not_skips(client, hosts, transport, clock):
     assert timed_out["last_status_code"] is None
 
 
+def test_a_host_that_answered_its_latest_attempt_has_recovered(client, hosts, transport):
+    # A busy public server: three 5xx (one request and its two retries), then the
+    # next request is answered.
+    transport.queue += [Fake(504), Fake(504), Fake(502), Fake(200)]
+    client.request("GET", INIT)
+    client.request("GET", INIT)
+    row = {s["host"]: s for s in hosts.stats()}[HOST]
+    assert (row["requests_24h"], row["errors_24h"], row["last_status_code"]) == (4, 3, 200)
+    assert row["status"] == "ok"
+    # Failing again once the latest attempt fails.
+    transport.queue += [Fake(503)] * 4
+    client.request("GET", INIT)
+    assert {s["host"]: s for s in hosts.stats()}[HOST]["status"] == "failing"
+
+
 def test_works_with_httpx(connect, clock):
     seen = []
 
@@ -354,7 +369,8 @@ def test_classification_rules(connect, clock):
 
     log("refused.example", [403, 403, 403, 200])  # mostly refused
     log("fine.example", [200, 200, 403])
-    log("failing.example", [500, 502, None, 200])  # mostly 5xx / timeouts
+    log("failing.example", [500, 200, 502, None])  # mostly 5xx / timeouts, failing now
+    log("recovered.example", [504, 504, 502, 200])  # a busy server answered the retry
     log("limited-earlier.example", [429, 200, 200, 200], ago=7200)  # a 429, 2 h ago
     log("quiet.example", [200], ago=2 * 86400)  # nothing in 24 h
     with connect() as conn:
@@ -368,6 +384,7 @@ def test_classification_rules(connect, clock):
     assert found["fine.example"]["status"] == "ok"
     assert found["fine.example"]["note"] == "2 of 3 requests answered in 24 hours"
     assert found["failing.example"]["status"] == "failing"
+    assert found["recovered.example"]["status"] == "ok"
     assert found["limited-earlier.example"]["status"] == "ok"
     assert found["quiet.example"]["status"] == "idle"
     paused = found["paused.example"]  # paused now, no requests needed to show it
