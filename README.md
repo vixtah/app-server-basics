@@ -140,6 +140,11 @@ the same response as a dict, `systemd_service(unit)` one systemd service and
 - `systemd_service(unit, *, now=None)`: one unit's service;
   `systemd_timer_service(timer, *, now=None)`: one timer's.
 - `FIELDS`, `STATUSES`, `ERROR_CHARS`: the contract's keys, statuses and error length.
+- Optional on any service (null when not given): `summary`, one line on what it is
+  doing now, and `recent`, up to 5 notable events newest first
+  (`[{"at", "text", "status"}]`), both redacted and cut to 160 characters. A check
+  that reports an outcome (a recap was written, a provider isn't blocked) rather
+  than a run uses kind `check`.
 
 Entries default to kind `scheduled` and services to `loop`, unless they declare
 `kind=`; `where` defaults to the app's `where=`. systemd doesn't count runs, so a

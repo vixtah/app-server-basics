@@ -96,6 +96,7 @@ def test_active_unit_is_ok_now():
         "expected_every_minutes": 5, "last_run_at": "2026-10-12T08:00:00Z",
         "last_ok_at": "2026-10-13T22:00:00Z", "last_status": "ok", "last_error": None,
         "last_duration_ms": None, "runs_24h": None, "failures_24h": None,
+        "summary": None, "recent": None,
     }
 
 
@@ -195,6 +196,7 @@ def test_timer_reports_the_oneshot_services_last_run():
         "expected_every_minutes": 1440, "last_run_at": "2026-10-13T11:39:36Z",
         "last_ok_at": "2026-10-13T11:39:38Z", "last_status": "ok", "last_error": None,
         "last_duration_ms": 2000, "runs_24h": None, "failures_24h": None,
+        "summary": None, "recent": None,
     }
 
 
@@ -554,3 +556,30 @@ def test_check_errors_are_redacted():
 
     s = build_heartbeats("app", extra=[leaky], now=NOW)["services"][0]
     assert s["last_error"] == "GET https://api.test/v1 Authorization: Bearer [redacted]"
+
+
+def test_summary_and_recent_are_optional_redacted_and_cut():
+    def fixer():
+        return {"id": "fixer", "kind": "check", "last_status": "ok",
+                "summary": "Building #217   for 14 min " + "z" * 300,
+                "recent": [
+                    {"at": "2026-10-13T21:50:00+00:00", "text": "Merged #215", "status": "ok"},
+                    {"text": "token=SECRETVALUE failed", "status": "failed"},
+                    {"at": "2026-10-13T21:00:00Z", "text": "", "status": "ok"},
+                    "not an event",
+                    {"text": "odd status", "status": "great"},
+                    *({"text": f"event {i}"} for i in range(9)),
+                ]}
+
+    plain, rich = build_heartbeats(
+        "app", extra=[lambda: {"id": "plain"}, fixer], now=NOW)["services"]
+    assert_contract(rich)
+    assert (plain["summary"], plain["recent"]) == (None, None)
+    assert rich["kind"] == "check"
+    assert rich["summary"].startswith("Building #217 for 14 min z") and len(rich["summary"]) == 160
+    assert rich["recent"][0] == {"at": "2026-10-13T21:50:00Z", "text": "Merged #215",
+                                 "status": "ok"}
+    assert rich["recent"][1] == {"at": None, "text": "token=[redacted] failed",
+                                 "status": "failed"}
+    assert rich["recent"][2]["status"] is None
+    assert len(rich["recent"]) == 5

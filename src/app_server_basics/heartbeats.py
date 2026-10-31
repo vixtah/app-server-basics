@@ -5,7 +5,7 @@ doing, in the shape of the heartbeat contract (automations
     {"app": "reserve", "generated_at": "2026-10-13T22:00:00Z", "services": [{
         "id", "name", "kind", "where", "expected_every_minutes", "last_run_at",
         "last_ok_at", "last_status", "last_error", "last_duration_ms", "runs_24h",
-        "failures_24h"}]}
+        "failures_24h", "summary", "recent"}]}
 
 The services come from three places, in this order:
 
@@ -14,7 +14,14 @@ The services come from three places, in this order:
 2. systemd units the app names (:class:`SystemdUnit` or a unit name, and
    :class:`SystemdTimer` for a timer plus the oneshot service it starts), read with
    ``systemctl show`` (no privileges);
-3. extra checks: callables the app passes, each returning one service dict.
+3. extra checks: callables the app passes, each returning one service dict. A check
+   that reports an outcome rather than a run (a recap was written, a provider isn't
+   blocked) uses kind ``check``.
+
+Any service may add ``summary``, one line on what it is doing now ("Building #217
+for 14 min · 2 waiting"), and ``recent``, its last few notable events, newest first:
+``[{"at", "text", "status"}]`` (at most 5; ``status`` one of the statuses or null).
+Both are null when not given, redacted like errors and cut to 160 characters.
 
 A unit or timer may name its own ``record_run`` history (``runs=``): its live state
 from systemd then carries that history's 24-hour counts (and its last run when
@@ -57,10 +64,14 @@ ERROR_CHARS = 300
 FIELDS = (
     "id", "name", "kind", "where", "expected_every_minutes", "last_run_at",
     "last_ok_at", "last_status", "last_error", "last_duration_ms", "runs_24h",
-    "failures_24h",
+    "failures_24h", "summary", "recent",
 )
 STATUSES = frozenset({"ok", "failed", "running", "skipped", "unknown"})
 _TIMESTAMPS = ("last_run_at", "last_ok_at")
+#: ``summary`` and each ``recent`` text are cut to this many characters.
+SUMMARY_CHARS = 160
+#: At most this many ``recent`` events are reported.
+RECENT_MAX = 5
 _PROPS = ("LoadState,ActiveState,Result,ExecMainStatus,ActiveEnterTimestamp,NRestarts,"
           "ExecMainStartTimestamp,ExecMainExitTimestamp")
 _TIMER_PROPS = ("LoadState,ActiveState,UnitFileState,LastTriggerUSec,NextElapseUSecRealtime,"
@@ -144,6 +155,30 @@ def _short(text: Any) -> str | None:
     return None if text is None else redact(str(text))[:ERROR_CHARS]
 
 
+def _line(text: Any) -> str | None:
+    """A summary or event text: one line, redacted, cut."""
+    if text is None:
+        return None
+    line = " ".join(redact(str(text)).split())
+    return line[:SUMMARY_CHARS] or None
+
+
+def _recent(value: Any) -> list[dict[str, Any]] | None:
+    """The valid ``recent`` events (``{at, text, status}``, text required)."""
+    if not isinstance(value, list | tuple):
+        return None
+    events = []
+    for raw in value:
+        text = _line(raw.get("text")) if isinstance(raw, dict) else None
+        if text:
+            status = raw.get("status")
+            events.append({"at": _timestamp(raw.get("at")), "text": text,
+                           "status": status if status in STATUSES else None})
+        if len(events) == RECENT_MAX:
+            break
+    return events or None
+
+
 def _error_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"[:ERROR_CHARS]
 
@@ -155,6 +190,8 @@ def _service(raw: dict[str, Any], **defaults: Any) -> dict[str, Any]:
     if item["last_status"] not in STATUSES:
         item["last_status"] = "unknown"
     item["last_error"] = _short(item["last_error"])
+    item["summary"] = _line(item["summary"])
+    item["recent"] = _recent(item["recent"])
     for key in _TIMESTAMPS:
         item[key] = _timestamp(item[key])
     if item["id"] is not None:
