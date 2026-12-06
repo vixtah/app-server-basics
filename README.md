@@ -299,8 +299,9 @@ other processes see the same state:
   at most 24. The count is remembered 30 days after the pause, so expiry or a restart
   doesn't start over; only a success on the request that was refused (same method and
   path) clears it.
-- **Counts.** Every request sent is counted (status, or `timeout`/`transport`); skipped
-  ones are not. `Hosts.stats()` gives each host's last 24 hours.
+- **Counts.** Every request sent is counted (status, or `timeout`/`transport`, or
+  `refused` for a refusal page); skipped ones are not. A host is checked again before each
+  attempt, once it has its turn, so another caller's 429 or pause stops it too. `Hosts.stats()` gives each host's last 24 hours.
 - **No secrets in errors.** A refusal is remembered as `METHOD /path`, never the query;
   `describe_error(exc)` is a redacted one-line error (`orbit_jobs.redact`).
 
@@ -346,7 +347,8 @@ remembered refusal now, in the shape of Reserve's `/api/reserve/sources`:
  "note": "refuses this server (HTTP 403); paused until 2026-10-14T03:36:26Z"}
 ```
 
-`status` is the first match of `blocked` (paused now, or mostly 401/403 in 24 hours),
+`status` is the first match of `blocked` (paused now, or mostly 401/403 or refusal pages
+in 24 hours),
 `rate_limited` (cooling down now, or a 429 in the last hour), `failing` (mostly 5xx or
 no answer), `idle` (no requests in 24 hours), else `ok`. `cooldown_until` is the later of
 the cooldown and the pause. The app adds its own names and groups (`id`).

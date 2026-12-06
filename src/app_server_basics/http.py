@@ -51,6 +51,7 @@ from orbit_jobs.redact import redact
 
 __all__ = [
     "ERROR_CHARS",
+    "REFUSED",
     "STATS_FIELDS",
     "STATUSES",
     "Blocked",
@@ -73,13 +74,17 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
+#: The ``error`` an attempt is counted with when its answer was a refusal the caller
+#: recognised (a page instead of data): its status is NULL, so it is never an answer.
+REFUSED = "refused"
+
 #: The keys of each :meth:`Hosts.stats` entry, in order.
 STATS_FIELDS = (
     "id", "host", "requests_24h", "ok_24h", "rate_limited_24h", "rejected_24h", "errors_24h",
     "last_status_code", "last_ok_at", "cooldown_until", "status", "note",
 )
-#: A host's status, first match wins: ``blocked`` (paused now, or mostly 401/403 in the
-#: window), ``rate_limited`` (cooling down now, or a 429 in the last hour), ``failing``
+#: A host's status, first match wins: ``blocked`` (paused now, or mostly 401/403 or
+#: refusal pages in the window), ``rate_limited`` (cooling down now, or a 429 in the last hour), ``failing``
 #: (mostly 5xx or transport errors), ``idle`` (no requests in the window), else ``ok``.
 #: Mostly 5xx no longer counts once the host's latest attempt was answered (2xx/3xx): a
 #: busy server that recovered on a retry is ``ok``, not failing for the rest of the
@@ -480,7 +485,8 @@ class Hosts:
 
     def record(self, url: str, status: int | None = None, error: str | None = None) -> None:
         """Count one request sent: its HTTP status, or ``error`` (:func:`error_category`)
-        when it got no answer. Requests a cooldown or pause skipped are not counted."""
+        when it got no answer, or :data:`REFUSED` with no status when the answer was a
+        refusal page. Requests a cooldown or pause skipped are not counted."""
         host = self.key(url)
         if not host:
             return
@@ -527,11 +533,11 @@ class Hosts:
                 "SELECT host, SUM(at>=?), "
                 "SUM(at>=? AND status BETWEEN 200 AND 399), "
                 "SUM(at>=? AND status=429), SUM(at>=? AND status=429), "
-                "SUM(at>=? AND status IN (401,403)), "
-                "SUM(at>=? AND (status>=500 OR status IS NULL)), "
+                "SUM(at>=? AND (status IN (401,403) OR error=?)), "
+                "SUM(at>=? AND (status>=500 OR (status IS NULL AND error IS NOT ?))), "
                 "MAX(CASE WHEN status BETWEEN 200 AND 399 THEN at END) "
                 "FROM http_attempts GROUP BY host",
-                (since, since, since, recent_since, since, since))}
+                (since, since, since, recent_since, since, REFUSED, since, REFUSED))}
             last = {r[0]: r[1] for r in conn.execute(
                 "SELECT a.host, a.status FROM http_attempts a JOIN (SELECT host, "
                 "MAX(at) AS at FROM http_attempts GROUP BY host) m "
@@ -612,7 +618,8 @@ def _default_backoff(attempt: int) -> float:
 class PoliteClient:
     """Requests through ``send`` that respect :class:`Hosts`.
 
-    Each :meth:`request` checks the host first (raising :class:`CoolingDown` or
+    Each :meth:`request` checks the host first, and again before each attempt once it
+    has its ``pace`` slot or its retry is due (raising :class:`CoolingDown` or
     :class:`Blocked` without sending anything), counts every attempt, records the
     cooldown a 429 calls for (never retrying it), retries 5xx answers up to ``retries``
     times (sleeping ``backoff(attempt)`` seconds), raises :class:`Blocked` for a refusal
@@ -632,15 +639,23 @@ class PoliteClient:
                 refused: Callable[[Any], str | None] | None = None, **kwargs) -> Any:
         hosts, policy = self.hosts, self.hosts.policy
         state = hosts.check(method, url)
+        reason = None
         for attempt in range(self.retries + 1):
             with self.pace(url) if self.pace else nullcontext():
+                if attempt or self.pace:
+                    # Another caller may have cooled or paused the host while this one
+                    # waited for its turn or its retry.
+                    state = hosts.check(method, url)
                 try:
                     response = self.send(method, url, **kwargs)
                 except Exception as exc:
                     hosts.record(url, error=error_category(exc))
                     raise
             status = response.status_code
-            hosts.record(url, status)
+            if status < 400 and refused is not None:
+                reason = refused(response)
+            # A refusal page is counted as a refusal, never as an answer.
+            hosts.record(url, None if reason else status, REFUSED if reason else None)
             # Retrying a 429 at once is what extends a ban: stop the host instead.
             if hosts.cooldown(url, status, response.headers) is not None:
                 break
@@ -650,8 +665,8 @@ class PoliteClient:
                 time.sleep(self.backoff(attempt))
         if status in policy.block_statuses:
             raise hosts.refuse(method, url, f"HTTP {status}")
+        if reason:
+            raise hosts.refuse(method, url, reason)
         if status < 400:
-            if refused is not None and (reason := refused(response)):
-                raise hosts.refuse(method, url, reason)
             hosts.accept(method, url, state)
         return response

@@ -185,6 +185,34 @@ def test_a_bot_wall_instead_of_data_is_a_refusal(client, hosts, transport, clock
     assert len(transport.calls) == 2
 
 
+def test_a_refused_page_is_counted_as_a_refusal_not_a_success(client, hosts, transport):
+    def html(response):
+        return "HTML instead of data" if "html" in response.headers.get(
+            "content-type", "") else None
+
+    transport.queue += [Fake(200, {"content-type": "text/html"})] * 2
+    for _ in range(2):
+        with pytest.raises(Blocked):
+            client.request("GET", INIT, refused=html)
+    row = {s["host"]: s for s in hosts.stats()}[HOST]
+    assert (row["requests_24h"], row["ok_24h"], row["rejected_24h"],
+            row["errors_24h"]) == (2, 0, 2, 0)
+    assert row["last_ok_at"] is None and row["last_status_code"] is None
+    with hosts.connect() as conn:
+        assert conn.execute("SELECT status, error FROM http_attempts").fetchall() == [
+            (None, "refused")] * 2
+
+
+def test_a_refused_page_after_the_pause_still_reads_blocked(connect, clock):
+    hosts = Hosts(connect, Policy(), clock=clock, batch=1)
+    for i in range(3):
+        clock.now = START - 60 + i
+        hosts.record(f"https://{HOST}/x", None, "refused")
+    clock.now = START
+    row = {s["host"]: s for s in hosts.stats()}[HOST]
+    assert row["status"] == "blocked" and row["note"] == "mostly HTTP 401/403"
+
+
 def test_state_survives_a_new_hosts_object(connect, client, transport, clock):
     transport.queue += [Fake(403), Fake(403)]
     for _ in range(2):
@@ -294,6 +322,34 @@ def test_pace_wraps_each_attempt(hosts, transport):
     PoliteClient(hosts, transport, retries=2, backoff=lambda a: 0, pace=pace).request(
         "GET", INIT)
     assert entered == [INIT, INIT]
+
+
+def test_each_attempt_rechecks_the_host_once_it_has_its_turn(hosts, transport, clock):
+    # Another caller's 429 lands while this one waits for its pace slot or its retry:
+    # nothing more is sent to the host.
+    @contextmanager
+    def pace(url):
+        if not transport.calls:
+            hosts.cooldown(INIT, 429, {"Retry-After": "600"})
+        yield
+
+    client = PoliteClient(hosts, transport, retries=2, backoff=lambda a: 0, pace=pace)
+    with pytest.raises(CoolingDown):
+        client.request("GET", INIT)
+    assert transport.calls == []
+
+
+def test_a_retry_rechecks_the_host(hosts, transport, clock):
+    def backoff(attempt):
+        hosts.refuse("GET", INIT, "HTTP 403")
+        hosts.refuse("GET", INIT, "HTTP 403")  # another caller paused the host
+        return 0
+
+    transport.queue += [Fake(503)] * 3
+    client = PoliteClient(hosts, transport, retries=2, backoff=backoff)
+    with pytest.raises(Blocked):
+        client.request("GET", INIT)
+    assert len(transport.calls) == 1
 
 
 def test_counts_every_attempt_but_not_skips(client, hosts, transport, clock):
