@@ -254,6 +254,14 @@ def test_cooldown_length_within_the_policy(hosts, clock, header, seconds):
     assert hosts.cooldown(INIT, 429, headers) == clock.now + seconds
 
 
+def test_a_shorter_cooldown_never_shortens_a_longer_one(hosts, clock):
+    long = hosts.cooldown(INIT, 429, {"Retry-After": "3600"})
+    assert hosts.cooldown(INIT, 429, {"Retry-After": "120"}) == long
+    assert hosts.state(INIT).cooling(clock.now) == long
+    clock.now += 3601
+    assert hosts.cooldown(INIT, 429, {"Retry-After": "120"}) == clock.now + 120
+
+
 @pytest.mark.parametrize("header,seconds", [
     ("60", 43200), ("172800", 172800), ("garbage", 43200), ("-1", 43200), ("0", 43200),
     ("Tue, 13 Oct 2026 10:00:00 GMT", 43200), ("Thu, 15 Oct 2026 12:00:00 GMT", 172800),
@@ -322,6 +330,21 @@ def test_pace_wraps_each_attempt(hosts, transport):
     PoliteClient(hosts, transport, retries=2, backoff=lambda a: 0, pace=pace).request(
         "GET", INIT)
     assert entered == [INIT, INIT]
+
+
+def test_a_429_is_recorded_before_the_pace_slot_is_released(hosts, transport, clock):
+    # The next caller waiting for the slot must find the host cooling down.
+    cooling_at_release = []
+
+    @contextmanager
+    def pace(url):
+        yield
+        cooling_at_release.append(hosts.state(url).cooling(clock.now) if hosts.state(url)
+                                  else None)
+
+    transport.queue.append(Fake(429))
+    PoliteClient(hosts, transport, pace=pace).request("GET", INIT)
+    assert cooling_at_release[0] is not None
 
 
 def test_each_attempt_rechecks_the_host_once_it_has_its_turn(hosts, transport, clock):

@@ -424,7 +424,8 @@ class Hosts:
     def cooldown(self, url: str, status: int, headers: Mapping[str, str] | None = None
                  ) -> float | None:
         """Record the cooldown ``status`` (and its ``Retry-After``) calls for under the
-        policy; returns its end, or None when the answer asks for none."""
+        policy, keeping a later one already recorded; returns its end, or None when the
+        answer asks for none."""
         policy = self.policy
         if status not in policy.cooldown_statuses and not policy.retry_after_any_status:
             return None
@@ -437,6 +438,9 @@ class Hosts:
         with self.connect() as conn:
             _begin(conn)
             current = read_state(conn, host, now) or HostState(host)
+            if current.cooldown_until and current.cooldown_until > until:
+                # A shorter answer from a parallel request never shortens a longer cooldown.
+                return current.cooldown_until
             _write(conn, replace(current, cooldown_until=until, cooldown_status=status), now)
         return until
 
@@ -651,13 +655,15 @@ class PoliteClient:
                 except Exception as exc:
                     hosts.record(url, error=error_category(exc))
                     raise
-            status = response.status_code
-            if status < 400 and refused is not None:
-                reason = refused(response)
-            # A refusal page is counted as a refusal, never as an answer.
-            hosts.record(url, None if reason else status, REFUSED if reason else None)
+                status = response.status_code
+                if status < 400 and refused is not None:
+                    reason = refused(response)
+                # Recorded before the pace slot is released, so a caller waiting for it
+                # sees this answer's cooldown. A refusal page counts as a refusal.
+                hosts.record(url, None if reason else status, REFUSED if reason else None)
+                cooled = hosts.cooldown(url, status, response.headers) is not None
             # Retrying a 429 at once is what extends a ban: stop the host instead.
-            if hosts.cooldown(url, status, response.headers) is not None:
+            if cooled:
                 break
             if status < 500:
                 break
